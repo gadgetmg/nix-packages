@@ -123,6 +123,17 @@
         ${lib.escapeShellArg (lib.cmakeFeature "CMAKE_HIP_ARCHITECTURES" (builtins.concatStringsSep ";" rocmGpuTargets))} \
         ${lib.cmakeFeature "CMAKE_HIP_COMPILER" "${rocmPackages.clang}/bin/amdclang++"}
       cmake --build "$cmakeDir/../build-q4-lite" --target strata -j "$NIX_BUILD_CORES"
+
+      cmake -S "$cmakeDir" -B "$cmakeDir/../build-inkling2" -G Ninja \
+        ${lib.cmakeFeature "CMAKE_BUILD_TYPE" "Release"} \
+        ${lib.cmakeBool "STRATA_ENABLE_CUDA" false} \
+        ${lib.cmakeBool "STRATA_ENABLE_HIP" true} \
+        ${lib.cmakeBool "STRATA_BUILD_TESTS" false} \
+        ${lib.cmakeBool "STRATA_PORTABLE" false} \
+        ${lib.cmakeFeature "STRATA_GGML_DIR" "${llamaSrc}"} \
+        ${lib.escapeShellArg (lib.cmakeFeature "CMAKE_HIP_ARCHITECTURES" (builtins.concatStringsSep ";" rocmGpuTargets))} \
+        ${lib.cmakeFeature "CMAKE_HIP_COMPILER" "${rocmPackages.clang}/bin/amdclang++"}
+      cmake --build "$cmakeDir/../build-inkling2" --target strata -j "$NIX_BUILD_CORES"
     '';
 
     installPhase = ''
@@ -136,15 +147,17 @@
       cp -a . "$out/share/strata/"
       # file(COPY) carries the read-only permission bits of the nix store
       # source tree; make the copied build trees writable before removal
-      chmod -R u+w "$out/share/strata/build" "$out/share/strata/build-q4-lite"
-      rm -rf "$out/share/strata/build" "$out/share/strata/build-q4-lite"
+      chmod -R u+w "$out/share/strata/build" "$out/share/strata/build-q4-lite" "$out/share/strata/build-inkling2"
+      rm -rf "$out/share/strata/build" "$out/share/strata/build-q4-lite" "$out/share/strata/build-inkling2"
 
       # The engine of a model shape is a component of its own
       # (strata_control/shape_engine.py): <components>/shapes/<shape>/engine/. The
       # hydrator copies share/strata into the data folder, so setup finds it
       # installed and starts no download.
-      shapeEngine="$out/share/strata/components/shapes/q4_lite/engine/${version}-linux-x86_64-hip"
-      install -Dm755 build-q4-lite/strata "$shapeEngine/strata"
+      q4liteEngine="$out/share/strata/components/shapes/q4_lite/engine/${version}-linux-x86_64-hip"
+      install -Dm755 build-q4-lite/strata "$q4liteEngine/strata"
+      inkling2Engine="$out/share/strata/components/shapes/inkling2/engine/${version}-linux-x86_64-hip"
+      install -Dm755 build-inkling2/strata "$inkling2Engine/strata"
 
       # the engine copy's BUILD.json must carry the same src hash setup.py
       # recomputes at run time, or it recompiles the engine instead of using it
@@ -209,6 +222,44 @@
           "id": "strata-q4-lite",
           "name": "strata-q4-lite",
           "shape": "q4_lite",
+          "version": version,
+          "platform": "linux-x86_64",
+          "backend": "hip",
+          "archs": archs,
+          "min_driver": {},
+          "build_id": f"nix-{version}",
+          "entrypoint": "strata",
+          "files": files,
+          "signature": None,
+      }
+      (folder / "engine-component.json").write_text(
+          json.dumps(manifest, indent=1) + "\n", encoding="utf-8"
+      )
+      PYEOF
+      ${lib.getExe pythonEnv} ${./test-hydrate.py} "$out/libexec/strata/hydrate.py"
+      ${lib.getExe pythonEnv} - \
+        "$out/share/strata/components/shapes/inkling2/engine/${version}-linux-x86_64-hip" \
+        ${lib.escapeShellArg version} ${lib.escapeShellArg (builtins.concatStringsSep ";" rocmGpuTargets)} <<'PYEOF'
+      import hashlib
+      import json
+      import sys
+      from pathlib import Path
+
+      folder, version, archs = Path(sys.argv[1]), sys.argv[2], sys.argv[3].split()
+      files = [
+          {
+              "path": path.name,
+              "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+              "bytes": path.stat().st_size,
+          }
+          for path in sorted(folder.iterdir())
+          if path.is_file()
+      ]
+      manifest = {
+          "schema_version": 2,
+          "id": "strata-inkling",
+          "name": "strata-inkling",
+          "shape": "inkling2",
           "version": version,
           "platform": "linux-x86_64",
           "backend": "hip",
