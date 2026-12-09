@@ -1,319 +1,173 @@
 {
   lib,
   stdenv,
-  autoAddDriverRunpath,
-  cmake,
-  # cudaPackages,
-  rocmPackages,
   fetchFromGitHub,
-  makeWrapper,
-  ninja,
+  fetchurl,
+  autoPatchelfHook,
+  addDriverRunpath,
+  jq,
+  nix-update-script,
   python3,
-  symlinkJoin,
-  rocmGpuTargets ? ["gfx1201"],
-}: let
-  version = "0.2.29";
-  # cudaCapabilities = cudaPackages.backendStdenv.cudaCapabilities;
-  # cudaArchitectures =
-  #   lib.concatMapStringsSep ";" (
-  #     lib.replaceStrings
-  #     ["."]
-  #     [""]
-  #   )
-  #   cudaCapabilities;
-  # experimentalSm60 = lib.any (capability: lib.versionOlder capability "7.5") cudaCapabilities;
-  # # the shape engine manifest lists what the build holds code for, in the sm_XX
-  # # spelling engine_component.py compares against nvidia-smi's compute capability
-  # cudaArchNames =
-  #   map (
-  #     capability: "sm_${lib.replaceStrings ["."] [""] capability}"
-  #   )
-  #   cudaCapabilities;
-  # # setup.py keeps the experimental CUDA 12 engine in its own folder (engine_dir(12));
-  # # 0.2.16 moves engine sources to engine/ and the run-time tree to terminal/
-  engineSubdir = "engine";
-  llamaRev = "3cf03257f219afbe7334045ff7c6a06ac68c627d";
-  llamaSrc = fetchFromGitHub {
-    owner = "ggml-org";
-    repo = "llama.cpp";
-    rev = llamaRev;
-    hash = "sha256-SRGoXa+4ACBCB3eaG9XFYhMN1i0FyPEy9Rrer+dFGYI=";
-  };
-  pythonEnv = python3.withPackages (ps: [
-    ps.numpy
-    ps.jinja2
-    ps.regex
-    ps.pyyaml
-    ps.tqdm
-    ps.requests
-    ps.pillow
-    ps.psutil
-    ps.packaging
-  ]);
-  runtimePython = python3.withPackages (ps: [
-    ps.textual
-    ps.truststore
-    ps.zstandard
-  ]);
-  hydrateScript = ''
-    dest="''${XDG_DATA_HOME:-''$HOME/.local/share}/strata"
-    ${lib.getExe pythonEnv} "${placeholder "out"}/libexec/strata/hydrate.py" \
-      "${placeholder "out"}/share/strata" "$dest"
-  '';
-  unwrapped = stdenv.mkDerivation (finalAttrs: {
-    pname = "strata";
-    inherit version;
-    src = fetchFromGitHub {
-      owner = "Niko1221";
-      repo = "Strata";
-      tag = "v${finalAttrs.version}";
-      hash = "sha256-R6x4TS2vj+8aZYD5hf2Jh5QJ5G9BGKelgNyRwxhM6f0=";
-    };
+  coreutils,
+  gnugrep,
+  writeShellApplication,
+}:
 
-    __structuredAttrs = true;
-    strictDeps = true;
+let
+  engineTag = "v0.2.25";
+  engineVersion = "0.1.73";
+  inklingTag = "v0.2.25";
+  inklingVersion = "0.1.73";
+  q4LiteTag = "v0.2.28";
+  q4LiteVersion = "0.1.75.1";
 
-    patches = [./pip-importable.patch];
+  python = python3.withPackages (
+    ps: with ps; [
+      jinja2
+      numpy
+      pillow
+      psutil
+      pyyaml
+      regex
+      requests
+      rich
+      textual
+      tqdm
+      truststore
+      zstandard
+    ]
+  );
 
-    nativeBuildInputs = [
-      cmake
-      ninja
-      # cudaPackages.cuda_nvcc
-      pythonEnv
-      autoAddDriverRunpath
-      makeWrapper
+  wrapper = writeShellApplication {
+    name = "strata";
+    runtimeInputs = [
+      coreutils
+      gnugrep
     ];
+    text = ''
+      app=@app@
+      export STRATA_INSTALL_DIR=''${STRATA_INSTALL_DIR:-''${XDG_DATA_HOME:-$HOME/.local/share}/strata/install}
+      export STRATA_COMPONENTS_DIR="$app/components"
+      export STRATA_UPDATE_FEED="$app/no-update-feed"
+      export STRATA_CONTROL_INSTALL=1
+      export PYTHONNOUSERSITE=1
+      export LD_LIBRARY_PATH=${lib.escapeShellArg "${addDriverRunpath.driverLink}/lib"}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 
-    buildInputs = with rocmPackages; [
-      clr
-      hipblas
-      hipblas-common
-      rocblas
-      hipblaslt
-    ];
-
-    cmakeFlags = [
-      (lib.cmakeBool "STRATA_ENABLE_CUDA" false)
-      (lib.cmakeBool "STRATA_ENABLE_HIP" true)
-      (lib.cmakeBool "STRATA_BUILD_TESTS" false)
-      (lib.cmakeBool "STRATA_PORTABLE" false)
-      (lib.cmakeFeature "STRATA_GGML_DIR" "${llamaSrc}")
-      (lib.cmakeFeature "CMAKE_HIP_ARCHITECTURES" (builtins.concatStringsSep ";" rocmGpuTargets))
-      (lib.cmakeFeature "CMAKE_HIP_COMPILER" "${rocmPackages.clang}/bin/amdclang++")
-    ];
-
-    env.cmakeDir = "../engine";
-
-    ninjaFlags = ["strata"];
-
-    postBuild = ''
-      # A model whose geometry is not Flash-Next runs on the same engine compiled
-      # for its shape (cmake/strata_geometry.cmake): Qwen4-35B-A3B's Unsloth GGUF
-      # build is q4_lite. Upstream ships that one as a downloaded component;
-      # compiling it here keeps every engine on this machine free of an FHS
-      # loader and of the feed's Ubuntu-built package.
-      cmake -S "$cmakeDir" -B "$cmakeDir/../build-q4-lite" -G Ninja \
-        ${lib.cmakeFeature "CMAKE_BUILD_TYPE" "Release"} \
-        ${lib.cmakeBool "STRATA_ENABLE_CUDA" false} \
-        ${lib.cmakeBool "STRATA_ENABLE_HIP" true} \
-        ${lib.cmakeBool "STRATA_BUILD_TESTS" false} \
-        ${lib.cmakeBool "STRATA_PORTABLE" false} \
-        ${lib.cmakeFeature "STRATA_GEOMETRY" "q4_lite"} \
-        ${lib.cmakeFeature "STRATA_GGML_DIR" "${llamaSrc}"} \
-        ${lib.escapeShellArg (lib.cmakeFeature "CMAKE_HIP_ARCHITECTURES" (builtins.concatStringsSep ";" rocmGpuTargets))} \
-        ${lib.cmakeFeature "CMAKE_HIP_COMPILER" "${rocmPackages.clang}/bin/amdclang++"}
-      cmake --build "$cmakeDir/../build-q4-lite" --target strata -j "$NIX_BUILD_CORES"
-
-      cmake -S "$cmakeDir" -B "$cmakeDir/../build-inkling2" -G Ninja \
-        ${lib.cmakeFeature "CMAKE_BUILD_TYPE" "Release"} \
-        ${lib.cmakeBool "STRATA_ENABLE_CUDA" false} \
-        ${lib.cmakeBool "STRATA_ENABLE_HIP" true} \
-        ${lib.cmakeBool "STRATA_BUILD_TESTS" false} \
-        ${lib.cmakeBool "STRATA_PORTABLE" false} \
-        ${lib.cmakeFeature "STRATA_GGML_DIR" "${llamaSrc}"} \
-        ${lib.escapeShellArg (lib.cmakeFeature "CMAKE_HIP_ARCHITECTURES" (builtins.concatStringsSep ";" rocmGpuTargets))} \
-        ${lib.cmakeFeature "CMAKE_HIP_COMPILER" "${rocmPackages.clang}/bin/amdclang++"}
-      cmake --build "$cmakeDir/../build-inkling2" --target strata -j "$NIX_BUILD_CORES"
-    '';
-
-    installPhase = ''
-      runHook preInstall
-
-      cd "$cmakeDir/.."
-
-      install -Dm755 build/strata "$out/share/strata/terminal/${engineSubdir}/strata"
-      install -Dm644 ${./hydrate.py} "$out/libexec/strata/hydrate.py"
-
-      cp -a . "$out/share/strata/"
-      # file(COPY) carries the read-only permission bits of the nix store
-      # source tree; make the copied build trees writable before removal
-      chmod -R u+w "$out/share/strata/build" "$out/share/strata/build-q4-lite" "$out/share/strata/build-inkling2"
-      rm -rf "$out/share/strata/build" "$out/share/strata/build-q4-lite" "$out/share/strata/build-inkling2"
-
-      # The engine of a model shape is a component of its own
-      # (strata_control/shape_engine.py): <components>/shapes/<shape>/engine/. The
-      # hydrator copies share/strata into the data folder, so setup finds it
-      # installed and starts no download.
-      q4liteEngine="$out/share/strata/components/shapes/q4_lite/engine/${version}-linux-x86_64-hip"
-      install -Dm755 build-q4-lite/strata "$q4liteEngine/strata"
-      inkling2Engine="$out/share/strata/components/shapes/inkling2/engine/${version}-linux-x86_64-hip"
-      install -Dm755 build-inkling2/strata "$inkling2Engine/strata"
-
-      # the engine copy's BUILD.json must carry the same src hash setup.py
-      # recomputes at run time, or it recompiles the engine instead of using it
-      cd "$out/share/strata/terminal"
-      python3 - <<'PYEOF'
-      import json
-      import setup
-
-      meta = {
-          "source": "local",
-          "version": setup.source_version(),
-          "archs": setup.arch_numbers("${(builtins.concatStringsSep ";" rocmGpuTargets)}"),
-          "src": setup.source_hash(setup.ENGINE_SOURCES),
-      }
-      with open("${engineSubdir}/BUILD.json", "w", encoding="utf-8") as f:
-          json.dump(meta, f, indent=1)
-      PYEOF
-      rm -rf "$out/share/strata/terminal/__pycache__"
-
-      # makeWrapper --run content is pasted verbatim into the generated wrapper, so
-      # $dest there is expanded each time the wrapper runs
-      makeWrapper ${lib.getExe pythonEnv} "$out/bin/strata" \
-        --run ${lib.escapeShellArg hydrateScript} \
-        --set STRATA_EXECV 1 \
-        --add-flags '"''$dest/terminal/setup.py"'
-
-      makeWrapper ${lib.getExe pythonEnv} "$out/bin/strata-chat" \
-        --run ${lib.escapeShellArg hydrateScript} \
-        --set STRATA_EXECV 1 \
-        --add-flags '"''$dest/terminal/tools/chat.py"'
-
-      runHook postInstall
-    '';
-
-    # The manifest hashes the package's files as they are in the store, so it is
-    # written in the check phase: fixupPhase patches the interpreter and runpath of
-    # both binaries after every postFixup hook has run, and a manifest hashed
-    # earlier names sizes the fixed-up files no longer have.
-    doInstallCheck = true;
-    installCheckPhase = ''
-      runHook preInstallCheck
-      ${lib.getExe pythonEnv} - \
-        "$out/share/strata/components/shapes/q4_lite/engine/${version}-linux-x86_64-hip" \
-        ${lib.escapeShellArg version} ${lib.escapeShellArg (builtins.concatStringsSep ";" rocmGpuTargets)} <<'PYEOF'
-      import hashlib
-      import json
-      import sys
-      from pathlib import Path
-
-      folder, version, archs = Path(sys.argv[1]), sys.argv[2], sys.argv[3].split()
-      files = [
-          {
-              "path": path.name,
-              "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-              "bytes": path.stat().st_size,
-          }
-          for path in sorted(folder.iterdir())
-          if path.is_file()
-      ]
-      manifest = {
-          "schema_version": 2,
-          "id": "strata-q4-lite",
-          "name": "strata-q4-lite",
-          "shape": "q4_lite",
-          "version": version,
-          "platform": "linux-x86_64",
-          "backend": "hip",
-          "archs": archs,
-          "min_driver": {},
-          "build_id": f"nix-{version}",
-          "entrypoint": "strata",
-          "files": files,
-          "signature": None,
-      }
-      (folder / "engine-component.json").write_text(
-          json.dumps(manifest, indent=1) + "\n", encoding="utf-8"
-      )
-      PYEOF
-      ${lib.getExe pythonEnv} ${./test-hydrate.py} "$out/libexec/strata/hydrate.py"
-      ${lib.getExe pythonEnv} - \
-        "$out/share/strata/components/shapes/inkling2/engine/${version}-linux-x86_64-hip" \
-        ${lib.escapeShellArg version} ${lib.escapeShellArg (builtins.concatStringsSep ";" rocmGpuTargets)} <<'PYEOF'
-      import hashlib
-      import json
-      import sys
-      from pathlib import Path
-
-      folder, version, archs = Path(sys.argv[1]), sys.argv[2], sys.argv[3].split()
-      files = [
-          {
-              "path": path.name,
-              "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-              "bytes": path.stat().st_size,
-          }
-          for path in sorted(folder.iterdir())
-          if path.is_file()
-      ]
-      manifest = {
-          "schema_version": 2,
-          "id": "strata-inkling",
-          "name": "strata-inkling",
-          "shape": "inkling2",
-          "version": version,
-          "platform": "linux-x86_64",
-          "backend": "hip",
-          "archs": archs,
-          "min_driver": {},
-          "build_id": f"nix-{version}",
-          "entrypoint": "strata",
-          "files": files,
-          "signature": None,
-      }
-      (folder / "engine-component.json").write_text(
-          json.dumps(manifest, indent=1) + "\n", encoding="utf-8"
-      )
-      PYEOF
-      ${lib.getExe pythonEnv} ${./test-hydrate.py} "$out/libexec/strata/hydrate.py"
-      runHook postInstallCheck
-    '';
-
-    passthru.llamaSrc = llamaSrc;
-
-    passthru.updateScript = [(toString ./update.sh)];
-
-    meta = {
-      description = "Local large language model inference stack with a ROCm engine and a self-managed data folder";
-      homepage = "https://github.com/Niko1221/Strata";
-      license = lib.licenses.mit;
-      maintainers = [lib.maintainers.xddxdd];
-      mainProgram = "strata";
-      platforms = lib.platforms.linux;
-    };
-  });
-in
-  symlinkJoin {
-    pname = "strata-runtime";
-    inherit version;
-    __structuredAttrs = false;
-    strictDeps = true;
-
-    paths = [unwrapped];
-    nativeBuildInputs = [makeWrapper];
-    postBuild = ''
-      for program in strata strata-chat; do
-        wrapProgram "$out/bin/$program" \
-          --prefix PYTHONPATH : "${runtimePython}/${python3.sitePackages}"
+      for config in "$STRATA_INSTALL_DIR"/strata-*.json; do
+        [ -f "$config" ] || continue
+        while IFS= read -r path; do
+          [ -e "$path" ] || { rm -- "$config"; break; }
+        done < <(grep -oE '/nix/store/[^/"]+' "$config" | sort -u)
       done
-      STRATA_NO_ACQUIRE=1 PYTHONPATH="${runtimePython}/${python3.sitePackages}:$out/share/strata/terminal" \
-        ${lib.getExe pythonEnv} -c \
-        'import setup; setup.pip_install(setup.runtime_packages(), "runtime dependencies"); import strata_cli.monitor'
-    '';
 
-    inherit (unwrapped) src meta;
-    passthru =
-      unwrapped.passthru
-      // {
-        inherit unwrapped;
-      };
-  }
+      exec ${python.interpreter} "$app/strata.py" "$@"
+    '';
+  };
+in
+stdenv.mkDerivation (finalAttrs: {
+  pname = "strata";
+  version = "0.2.29";
+
+  src = fetchFromGitHub {
+    owner = "Niko1221";
+    repo = "Strata";
+    tag = "v${finalAttrs.version}";
+    hash = "sha256-R6x4TS2vj+8aZYD5hf2Jh5QJ5G9BGKelgNyRwxhM6f0=";
+  };
+
+  # `nix-update -F strata --custom-dep engine --custom-dep inkling --custom-dep q4Lite`.
+  engine = fetchurl {
+    url = "https://github.com/Niko1221/Strata/releases/download/${engineTag}/strata-engine-${engineVersion}-linux-x86_64-hip-rx9070.tar.gz";
+    hash = "sha256-hFGSy5I0za7GVEnao3pIy1K1DvkoYuR6c/EWfYbZ4bg=";
+  };
+  inkling = fetchurl {
+    url = "https://github.com/Niko1221/Strata/releases/download/${inklingTag}/strata-inkling-${inklingVersion}-linux-x86_64-hip-rx9070.tar.gz";
+    hash = "sha256-Q2my0qXmaUHnB0Wp9HFIJS/ej853qv2CvK7B+wPCxEA=";
+  };
+  q4Lite = fetchurl {
+    url = "https://github.com/Niko1221/Strata/releases/download/${q4LiteTag}/strata-q4-lite-${q4LiteVersion}-linux-x86_64-hip-rx9070.tar.gz";
+    hash = "sha256-tKjlpGxZ/CoOcRBeZ86C5JweGM514CCVeV8fDjzoshQ=";
+  };
+
+  nativeBuildInputs = [
+    autoPatchelfHook
+    jq
+  ];
+  buildInputs = [ (lib.getLib stdenv.cc.cc) ];
+
+  dontConfigure = true;
+  dontBuild = true;
+  dontAutoPatchelf = true;
+  dontStrip = true;
+  dontPatchELF = true;
+
+  installPhase = ''
+    runHook preInstall
+
+    app=$out/share/strata
+    mkdir -p $app/docs $app/third_party
+    (
+      cd terminal
+      cp -r --parents strata.py strata_control strata_cli serve tools data setup.py \
+        requirements.txt requirements-monitor.txt bench/prompts/standard-v1 ref/load.py $app/
+    )
+    cp docs/MANAGEMENT_PROTOCOL.md docs/TERMINAL_LAUNCH.md $app/docs/
+    cp -r engine/third_party/strata-gguf-py $app/third_party/
+    substituteInPlace $app/strata_cli/cli.py --replace-fail \
+      'installer = Path(os.environ.get("STRATA_INSTALL_DIR") or ROOT) / "setup.py"' \
+      'installer = ROOT / "setup.py"'
+    sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt \
+      | head -n 1 > $app/VERSION
+    test -s $app/VERSION
+
+    installEngine() {
+      local dir=$1/$2-linux-x86_64-hip-rx9070
+      mkdir -p "$dir"
+      tar -xzf "$3" -C "$dir"
+      autoPatchelf "$dir"
+      (
+        cd "$dir"
+        jq -r '.files[].path' engine-component.json | while IFS= read -r file; do
+          jq -n --arg path "$file" \
+            --arg sha256 "$(sha256sum "$file" | cut -d ' ' -f 1)" \
+            --argjson bytes "$(stat -c %s "$file")" \
+            '{ $path, $sha256, $bytes }'
+        done | jq --slurpfile files /dev/stdin '.files = $files | .signature = null' \
+          engine-component.json > "$TMPDIR/engine-component.json"
+      )
+      mv "$TMPDIR/engine-component.json" "$dir/engine-component.json"
+    }
+    installEngine "$app/components/engine" ${engineVersion} ${finalAttrs.engine}
+    installEngine "$app/components/shapes/inkling2/engine" ${inklingVersion} ${finalAttrs.inkling}
+    installEngine "$app/components/shapes/q4_lite/engine" ${q4LiteVersion} ${finalAttrs.q4Lite}
+
+    install -Dm755 ${lib.getExe wrapper} $out/bin/strata
+    substituteInPlace $out/bin/strata --replace-fail '@app@' $app
+
+    runHook postInstall
+  '';
+
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    HOME=$TMPDIR ${python.interpreter} $out/share/strata/strata.py --version \
+      | grep -F "strata ${finalAttrs.version} "
+    runHook postInstallCheck
+  '';
+
+  passthru.updateScript = nix-update-script { };
+
+  meta = {
+    description = "Inference engine for large MoE models on consumer GPUs, experts offloaded to RAM and SSD";
+    homepage = "https://github.com/Niko1221/Strata";
+    license = [
+      lib.licenses.mit
+    ];
+    platforms = [ "x86_64-linux" ];
+    mainProgram = "strata";
+    sourceProvenance = [
+      lib.sourceTypes.fromSource
+      lib.sourceTypes.binaryNativeCode
+    ];
+  };
+})
